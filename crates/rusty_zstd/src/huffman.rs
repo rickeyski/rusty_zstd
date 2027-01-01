@@ -1766,7 +1766,7 @@ pub(crate) struct HuffCTable {
     celt: [u64; 256],
     /// Decode twin kept as the test oracle (`ct.table.decode_stream`). Test
     /// builds only: a shipping build derives the codes without it (P7, see
-    /// `canonical_celt`), so nothing there would read it.
+    /// `canonical_celt_into`), so nothing there would read it.
     #[cfg(test)]
     table: HuffmanTable,
     /// The weights of every symbol but the last one present, as a tree
@@ -1775,6 +1775,27 @@ pub(crate) struct HuffCTable {
     n_weights: u8,
     /// Longest code in this table (`tableLog`); picks `emit_celt`'s unroll.
     max_nbits: u8,
+}
+
+#[cfg(feature = "alloc")]
+impl HuffCTable {
+    /// An empty table, for the `_into` builders to fill.
+    #[inline(always)]
+    fn zeroed() -> Self {
+        Self {
+            celt: [0; 256],
+            #[cfg(test)]
+            table: HuffmanTable {
+                table: Vec::new(),
+                table_x2: Vec::new(),
+                max_bits: 0,
+                wide: Wide::NONE,
+            },
+            weights: [0; 256],
+            n_weights: 0,
+            max_nbits: 0,
+        }
+    }
 }
 
 #[cfg(feature = "alloc")]
@@ -2541,9 +2562,13 @@ fn limit_nbits_scan(nbits: &mut [u8; 256], present: &[u8], max_bits: u8) {
 #[cfg_attr(
     all(feature = "esp32-iram", target_arch = "xtensa", target_os = "none"),
     allow(unsafe_code),
-    link_section = ".rwtext.rusty_zstd.ctable_from_nbits"
+    link_section = ".rwtext.rusty_zstd.ctable_from_nbits_into"
 )]
-fn ctable_from_nbits(nbits: &[u8; 256], freq: Option<&[u32; 256]>) -> Result<HuffCTable, Error> {
+fn ctable_from_nbits_into(
+    nbits: &[u8; 256],
+    freq: Option<&[u32; 256]>,
+    ct: &mut HuffCTable,
+) -> Result<(), Error> {
     let max_symbol = nbits
         .iter()
         .rposition(|&nb| nb > 0)
@@ -2553,37 +2578,41 @@ fn ctable_from_nbits(nbits: &[u8; 256], freq: Option<&[u32; 256]>) -> Result<Huf
         return Err(Error::Corruption);
     }
     // P7: a complete code -- every code this crate's builder makes -- needs no
-    // decode table to find its codes; `canonical_celt` counts them out
+    // decode table to find its codes; `canonical_celt_into` counts them out
     // directly. An incomplete one still goes through the table, which fills
     // the gap with the implied last weight exactly as a decoder would.
-    let Some((celt, weights)) = canonical_celt(nbits, max_symbol, huff_log) else {
+    if !canonical_celt_into(nbits, max_symbol, huff_log, &mut ct.celt, &mut ct.weights) {
         let mut w = [0u8; 256];
         for (w, &nb) in w.iter_mut().zip(&nbits[..max_symbol]) {
             *w = if nb == 0 { 0 } else { huff_log + 1 - nb };
         }
-        return ctable_from_weights(&w[..max_symbol]);
-    };
+        *ct = ctable_from_weights(&w[..max_symbol])?;
+        return Ok(());
+    }
     #[cfg(test)]
-    let table = {
-        let mut wtmp = weights;
+    {
+        let mut wtmp = ct.weights;
         let table = table_from_weights(None, &mut wtmp, max_symbol, true)?;
         let (want_nbits, want_code) = codes_from_dtable(&table);
         assert_eq!(&want_nbits[..], &nbits[..]);
-        assert_eq!(celt, pack_celt(&want_nbits, &want_code));
-        table
-    };
+        assert_eq!(ct.celt, pack_celt(&want_nbits, &want_code));
+        ct.table = table;
+    }
     #[cfg(test)]
     nbits_census::note(huff_log, huff_mean_nbits_x10(nbits, freq));
     #[cfg(not(test))]
     let _ = freq;
-    Ok(HuffCTable {
-        celt,
-        #[cfg(test)]
-        table,
-        weights,
-        n_weights: max_symbol as u8,
-        max_nbits: huff_log,
-    })
+    ct.n_weights = max_symbol as u8;
+    ct.max_nbits = huff_log;
+    Ok(())
+}
+
+/// [`ctable_from_nbits_into`] into a new table.
+#[cfg(feature = "alloc")]
+fn ctable_from_nbits(nbits: &[u8; 256], freq: Option<&[u32; 256]>) -> Result<HuffCTable, Error> {
+    let mut ct = HuffCTable::zeroed();
+    ctable_from_nbits_into(nbits, freq, &mut ct)?;
+    Ok(ct)
 }
 
 #[cfg(feature = "alloc")]
@@ -2618,8 +2647,23 @@ pub(crate) fn ctable_from_weights(weights: &[u8]) -> Result<HuffCTable, Error> {
     })
 }
 
-/// The prefix codes of a complete code with these lengths (`nbits[s]` bits for
-/// symbol `s`, 0 = absent), or `None` if the code is not complete.
+/// [`canonical_celt_into`] into fresh arrays, for the tests: `None` where
+/// that returns `false`.
+#[cfg(all(feature = "alloc", test))]
+fn canonical_celt(
+    nbits: &[u8; 256],
+    max_symbol: usize,
+    huff_log: u8,
+) -> Option<([u64; 256], [u8; 256])> {
+    let mut celt = [0u64; 256];
+    let mut weights = [0u8; 256];
+    canonical_celt_into(nbits, max_symbol, huff_log, &mut celt, &mut weights)
+        .then_some((celt, weights))
+}
+
+/// Writes the prefix codes of a complete code with these lengths (`nbits[s]`
+/// bits for symbol `s`, 0 = absent) into `celt`, and the weights into
+/// `weights`; `false` if the code is not complete.
 ///
 /// RFC 8878 section 4.2.1.1: symbols are sorted by weight -- shortest codes
 /// last -- and by symbol within a weight, and the codes are handed out in that
@@ -2643,17 +2687,25 @@ pub(crate) fn ctable_from_weights(weights: &[u8]) -> Result<HuffCTable, Error> {
 /// one pass: `next[nb]` is the next element of that length, code and length
 /// both, and `step[nb]` moves its code on by one. Length 0 has both zero, so
 /// an absent symbol needs no test.
-#[cfg(feature = "alloc")]
-fn canonical_celt(
+///
+/// Every entry of both arrays is written (they are unspecified after `false`).
+/// In place, not returned: a 2 KiB table returned by value is copied at each
+/// step out to where it is kept, several `memcpy`s per literals section.
+fn canonical_celt_into(
     nbits: &[u8; 256],
     max_symbol: usize,
     huff_log: u8,
-) -> Option<([u64; 256], [u8; 256])> {
+    celt: &mut [u64; 256],
+    weights: &mut [u8; 256],
+) -> bool {
     let log = u32::from(huff_log);
     // Index by `nb & 15`: `nb <= huff_log <= MAX_BITS` (11), checked by the
     // caller, so the mask changes nothing and removes the bounds checks.
     let mut count = [0u32; 16];
-    for &nb in nbits.get(..=max_symbol)? {
+    let Some(used) = nbits.get(..=max_symbol) else {
+        return false;
+    };
+    for &nb in used {
         count[usize::from(nb & 15)] += 1;
     }
     let mut kraft = 0u32;
@@ -2661,7 +2713,7 @@ fn canonical_celt(
         kraft += count[nb as usize & 15] << (log - nb);
     }
     if kraft != 1 << log {
-        return None;
+        return false;
     }
     let mut next = [0u64; 16];
     let mut step = [0u64; 16];
@@ -2674,9 +2726,7 @@ fn canonical_celt(
         weight[i] = (log + 1 - nb) as u8;
         first = (first + count[i]) >> 1;
     }
-    let mut celt = [0u64; 256];
-    let mut weights = [0u8; 256];
-    for ((c, w), &nb) in celt.iter_mut().zip(&mut weights).zip(&nbits[..=max_symbol]) {
+    for ((c, w), &nb) in celt.iter_mut().zip(weights.iter_mut()).zip(used) {
         let i = usize::from(nb & 15);
         *c = next[i];
         // Wraps only after a length's last code.
@@ -2684,8 +2734,10 @@ fn canonical_celt(
         *w = weight[i];
     }
     // The last symbol's weight is implied, not stated.
+    celt[max_symbol + 1..].fill(0);
+    weights[max_symbol + 1..].fill(0);
     weights[max_symbol & 255] = 0;
-    Some((celt, weights))
+    true
 }
 
 /// The `(nbits, code)` of every symbol in a decode table: its first slot,
@@ -2774,6 +2826,15 @@ pub(crate) fn build_ctable_from_freq(freq: &[u32; 256]) -> Result<HuffCTable, Er
 fn build_ctable_and_bits(freq: &[u32; 256]) -> Result<(HuffCTable, u64), Error> {
     let (nbits, bits) = huffman_nbits(freq)?;
     Ok((ctable_from_nbits(&nbits, Some(freq))?, bits))
+}
+
+/// [`build_ctable_and_bits`] into `ct`; the bits are returned.
+#[cfg(feature = "alloc")]
+#[inline(always)]
+fn build_ctable_and_bits_into(freq: &[u32; 256], ct: &mut HuffCTable) -> Result<u64, Error> {
+    let (nbits, bits) = huffman_nbits(freq)?;
+    ctable_from_nbits_into(&nbits, Some(freq), ct)?;
+    Ok(bits)
 }
 
 #[cfg(all(feature = "alloc", test))]
@@ -3249,10 +3310,10 @@ pub(crate) fn literals_worth_huffman(lits: &[u8]) -> bool {
     // `| 1` makes the walk cycle through every phase.
     let step = ((lits.len() / SAMPLE).max(1)) | 1;
     let mut n = 0u32;
-    let mut i = 0usize;
-    while i < lits.len() && n < SAMPLE as u32 {
-        freq[lits[i] as usize] += 1;
-        i += step;
+    // The literals at 0, step, 2 * step, ..., at most SAMPLE of them. An
+    // iterator, so the loop carries no bounds check and no second counter.
+    for &b in lits.iter().step_by(step).take(SAMPLE) {
+        freq[usize::from(b)] += 1;
         n += 1;
     }
     worth_huffman_from(&freq, n, lits.len())
@@ -3400,9 +3461,28 @@ pub(crate) fn encode_literals_section_into(
         return Ok(HuffUpdate::Unchanged);
     }
     // A longer section is sampled: test it before counting it.
-    if n as usize > WORTH_SAMPLE && !literals_worth_huffman(lits) {
-        write_raw_or_rle_into(dst, lits, false);
-        return Ok(HuffUpdate::Unchanged);
+    let mut freq = [0u32; 256];
+    // Below `2 * WORTH_SAMPLE` literals, `literals_worth_huffman`'s stride is
+    // 1, so its sample is the first `WORTH_SAMPLE` literals. Without a previous
+    // table the full count below is one histogram, and it counted those
+    // literals a second time. Here they are counted once: the prefix first,
+    // tested exactly as the sample was, then the rest added. Same histogram,
+    // same decision.
+    let mut counted = false;
+    if n as usize > WORTH_SAMPLE {
+        if prev.is_none() && (n as usize) < 2 * WORTH_SAMPLE {
+            debug_assert_eq!(((lits.len() / WORTH_SAMPLE).max(1)) | 1, 1);
+            hist_count(&lits[..WORTH_SAMPLE], &mut freq);
+            if !worth_huffman_from(&freq, WORTH_SAMPLE as u32, lits.len()) {
+                write_raw_or_rle_into(dst, lits, false);
+                return Ok(HuffUpdate::Unchanged);
+            }
+            hist_count(&lits[WORTH_SAMPLE..], &mut freq);
+            counted = true;
+        } else if !literals_worth_huffman(lits) {
+            write_raw_or_rle_into(dst, lits, false);
+            return Ok(HuffUpdate::Unchanged);
+        }
     }
     // libzstd `ZSTD_compressLiterals`: 1-stream iff regen < 256, else 4-stream.
     let preferred: u32 = if n >= 256 { 4 } else { 1 };
@@ -3429,7 +3509,6 @@ pub(crate) fn encode_literals_section_into(
     //
     // Only a previous table asks for the segments' own counts, and the first
     // block of a frame -- all of a small message -- has none.
-    let mut freq = [0u32; 256];
     let mut leased;
     let segs: &[[u32; 256]] = if prev.is_some() && preferred == 4 {
         leased = crate::scratch::lease(&SC_SEGS);
@@ -3441,7 +3520,9 @@ pub(crate) fn encode_literals_section_into(
         }
         &leased
     } else {
-        hist_count(lits, &mut freq);
+        if !counted {
+            hist_count(lits, &mut freq);
+        }
         core::slice::from_ref(&freq)
     };
     // P10: a section of at most WORTH_SAMPLE literals is sampled whole, so the
@@ -3461,9 +3542,13 @@ pub(crate) fn encode_literals_section_into(
 
     // Explicit match, not `.and_then(closure)`: the closure outlines and
     // carries write_tree's shifts as baseline code inside the twin.
-    let new_tbl = match build_ctable_and_bits(&freq) {
-        Ok((ct, bits)) => match write_tree(&ct) {
-            Ok(t) => Some((ct, t, bits)),
+    // Built in place (see `canonical_celt_into`): one table, zeroed once, and
+    // copied only into the `Arc` when it wins and is kept. Moved through the
+    // `Ok`, the `Some` and the `if let`, it was copied three times more.
+    let mut new_ct = HuffCTable::zeroed();
+    let new_tbl = match build_ctable_and_bits_into(&freq, &mut new_ct) {
+        Ok(bits) => match write_tree(&new_ct) {
+            Ok(t) => Some((t, bits)),
             Err(_) => None,
         },
         Err(_) => None,
@@ -3491,10 +3576,10 @@ pub(crate) fn encode_literals_section_into(
             // would SUCCEED (same coverage and 65535 checks), so the 1-stream
             // retry below would not have run either.
             let futile = match &new_tbl {
-                Some((ct, tree, _)) => {
+                Some((tree, _)) => {
                     match (
                         body_bytes_exact(prev_ct, segs, preferred),
-                        body_bytes_exact(ct, segs, preferred),
+                        body_bytes_exact(&new_ct, segs, preferred),
                     ) {
                         (Some(bp), Some(bn)) => bp >= bn + tree.len() + 8,
                         _ => false,
@@ -3537,7 +3622,8 @@ pub(crate) fn encode_literals_section_into(
     // every candidate into a staging buffer and copying the winner out.
     let mark = dst.len();
     let mut in_dst = 0usize;
-    if let Some((ct, tree, bits)) = new_tbl {
+    if let Some((tree, bits)) = new_tbl {
+        let ct = &new_ct;
         // A section is at least a 3-byte header, the tree, and the codes with
         // one end mark (exactly that, for one stream). When that cannot beat
         // the best so far it is a certain loss, known before a code is written.
@@ -3545,10 +3631,10 @@ pub(crate) fn encode_literals_section_into(
         if least < best_len {
             crate::prof::note_lit_try(3);
             let appended =
-                try_huff_section_append(dst, 2, preferred, n, &tree, &ct, lits).or_else(|| {
+                try_huff_section_append(dst, 2, preferred, n, &tree, ct, lits).or_else(|| {
                     if preferred == 4 {
                         dst.truncate(mark);
-                        try_huff_section_append(dst, 2, 1, n, &tree, &ct, lits)
+                        try_huff_section_append(dst, 2, 1, n, &tree, ct, lits)
                     } else {
                         None
                     }
@@ -3564,7 +3650,7 @@ pub(crate) fn encode_literals_section_into(
                         sec_pool_give(old);
                     }
                     update = if keep {
-                        HuffUpdate::New(alloc::sync::Arc::new(ct))
+                        HuffUpdate::New(alloc::sync::Arc::new(new_ct))
                     } else {
                         HuffUpdate::Dropped
                     };
@@ -4712,6 +4798,96 @@ mod tests {
             }
         }
         assert!(yes > 500 && no > 500, "{yes} worth, {no} not");
+    }
+
+    /// Past `WORTH_SAMPLE` and below twice it the sampling stride is 1, so the
+    /// sample is the section's first `WORTH_SAMPLE` literals: the test on their
+    /// histogram, which `encode_literals_section_into` counts once and then
+    /// completes, is the sampled test.
+    #[test]
+    fn worth_test_on_the_first_sample_of_a_longer_section() {
+        let mut x = 0x9E37_79B9_7F4A_7C15u64;
+        let mut next = move || {
+            x ^= x << 13;
+            x ^= x >> 7;
+            x ^= x << 17;
+            x
+        };
+        let (mut yes, mut no) = (0, 0);
+        for case in 0..4000usize {
+            let len = WORTH_SAMPLE + 1 + case % (WORTH_SAMPLE - 1);
+            assert_eq!(((len / WORTH_SAMPLE).max(1)) | 1, 1);
+            let alpha = 2 + next() % 255;
+            let skew = case % 3;
+            let lits: Vec<u8> = (0..len)
+                .map(|_| {
+                    let r = next() % alpha;
+                    (if skew == 0 { r } else { r.min(next() % alpha) }) as u8
+                })
+                .collect();
+            let mut freq = [0u32; 256];
+            hist_count(&lits[..WORTH_SAMPLE], &mut freq);
+            let want = literals_worth_huffman(&lits);
+            assert_eq!(
+                worth_huffman_from(&freq, WORTH_SAMPLE as u32, len),
+                want,
+                "case {case}, len {len}, alphabet {alpha}"
+            );
+            hist_count(&lits[WORTH_SAMPLE..], &mut freq);
+            let mut all = [0u32; 256];
+            hist_count(&lits, &mut all);
+            assert_eq!(freq, all, "case {case}: the completed count");
+            if want {
+                yes += 1;
+            } else {
+                no += 1;
+            }
+        }
+        assert!(yes > 500 && no > 500, "{yes} worth, {no} not");
+    }
+
+    /// The encoder itself on sections of `WORTH_SAMPLE + 1` to
+    /// `2 * WORTH_SAMPLE - 1` literals with no previous table, which it counts
+    /// once: the sample first, tested, then the rest. Each section the sampled
+    /// test turns away goes out raw, and the bytes of all of them match a
+    /// fingerprint taken on v0.5.11, which counted those literals twice.
+    #[test]
+    fn longer_sections_encode_as_before() {
+        let mut x = 0x2545_F491_4F6C_DD1Du64;
+        let mut next = move || {
+            x ^= x << 13;
+            x ^= x >> 7;
+            x ^= x << 17;
+            x
+        };
+        let mut h = 0xCBF2_9CE4_8422_2325u64;
+        let (mut raw, mut huf) = (0, 0);
+        for case in 0..2000usize {
+            let len = WORTH_SAMPLE + 1 + case % (WORTH_SAMPLE - 1);
+            let alpha = 2 + next() % 255;
+            let skew = case % 3;
+            let lits: Vec<u8> = (0..len)
+                .map(|_| {
+                    let r = next() % alpha;
+                    (if skew == 0 { r } else { r.min(next() % alpha) }) as u8
+                })
+                .collect();
+            let (sec, _) = encode_literals_section(&lits, None).expect("section");
+            match sec[0] & 3 {
+                0 => raw += 1,
+                2 => huf += 1,
+                t => panic!("case {case}: section type {t}"),
+            }
+            if !literals_worth_huffman(&lits) {
+                assert_eq!(sec[0] & 3, 0, "case {case}, len {len}: turned away, so raw");
+                assert_eq!(&sec[sec.len() - len..], &lits[..], "case {case}");
+            }
+            for &b in &sec {
+                h = (h ^ u64::from(b)).wrapping_mul(0x0100_0000_01B3);
+            }
+        }
+        assert!(raw > 300 && huf > 300, "{raw} raw, {huf} Huffman");
+        assert_eq!(h, 0x15C9_69F1_71E4_416E, "sections differ from v0.5.11's");
     }
 
     /// P10: the lockstep segment counts are each segment's plain count, at
