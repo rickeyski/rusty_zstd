@@ -275,22 +275,28 @@ fn decompress_into_history(
 ) -> Result<(), Error> {
     // With `std` the one-shot calls reuse a decoder's memory too, one a thread:
     // for a small frame, allocating its tables is a good part of the work.
+    //
+    // The state is used where it lies. Taken out of the thread's slot and put
+    // back, the `BlockState` (408 bytes on x86-64) was copied three or four
+    // times a call, about 8% of the instructions of a 100-byte nci piece. A
+    // call that finds the slot borrowed (re-entered) or gone (thread exit)
+    // decodes with a state of its own, as a thread without one does.
     #[cfg(feature = "std")]
-    let mut state = ONE_SHOT
-        .try_with(core::cell::Cell::take)
-        .ok()
-        .flatten()
-        .unwrap_or_else(BlockState::new);
-    #[cfg(not(feature = "std"))]
-    let mut state = BlockState::new();
-    decompress_into_state(src, opts, dict, prefix, out, out_cap, &mut state)?;
-    // Not after an error, and not if large frames made it large: they gain
-    // nothing from it, and the thread would hold the memory for good.
-    #[cfg(feature = "std")]
-    if state.heap_bytes() <= ONE_SHOT_KEEPS {
-        let _ = ONE_SHOT.try_with(|c| c.set(Some(state)));
+    if let Ok(Some(r)) = ONE_SHOT.try_with(|c| {
+        let mut slot = c.try_borrow_mut().ok()?;
+        let state = slot.get_or_insert_with(BlockState::new);
+        let r = decompress_into_state(src, opts, dict, prefix, out, out_cap, state);
+        // Not after an error, and not if large frames made it large: they gain
+        // nothing from it, and the thread would hold the memory for good.
+        if r.is_err() || state.heap_bytes() > ONE_SHOT_KEEPS {
+            *slot = None;
+        }
+        Some(r)
+    }) {
+        return r;
     }
-    Ok(())
+    let mut state = BlockState::new();
+    decompress_into_state(src, opts, dict, prefix, out, out_cap, &mut state)
 }
 
 /// The most memory a thread keeps between one-shot calls.
@@ -301,8 +307,8 @@ const ONE_SHOT_KEEPS: usize = 64 << 10;
 std::thread_local! {
     /// The state of this thread's last one-shot call, for its allocations only:
     /// every frame starts from [`BlockState::reset`].
-    static ONE_SHOT: core::cell::Cell<Option<BlockState>> =
-        const { core::cell::Cell::new(None) };
+    static ONE_SHOT: core::cell::RefCell<Option<BlockState>> =
+        const { core::cell::RefCell::new(None) };
 }
 
 /// [`decompress_into_history`] over a caller's [`BlockState`], whose tables'
@@ -869,6 +875,46 @@ mod tests {
         assert_eq!(cases, 3 * 3 * PREFILLS.len(), "cases actually exercised");
         // 3 levels x 14 prefills x (90_000 + 200_000 + 35) bytes.
         assert_eq!(appended, 3 * PREFILLS.len() * (90_000 + 200_000 + 35));
+    }
+
+    /// The one-shot calls' state stays in the thread's slot after a frame
+    /// decodes, is dropped after one fails or grows it past `ONE_SHOT_KEEPS`,
+    /// and a call that finds the slot already borrowed decodes with a state of
+    /// its own.
+    #[cfg(feature = "std")]
+    #[test]
+    fn one_shot_state_kept_dropped_and_bypassed() {
+        let src = b"one shot, one shot, one shot state".repeat(8);
+        let f = crate::compress(&src, 3).unwrap();
+        let held = || ONE_SHOT.with(|c| c.borrow().is_some());
+        assert!(!held(), "a new thread holds no state");
+        assert_eq!(crate::decompress(&f).unwrap(), src);
+        assert!(held(), "kept after a frame that decodes");
+        let mut bad = f.clone();
+        let n = bad.len();
+        bad.truncate(n - 3);
+        assert!(crate::decompress(&bad).is_err());
+        assert!(!held(), "dropped after a frame that fails");
+        assert_eq!(crate::decompress(&f).unwrap(), src);
+        assert!(held());
+        ONE_SHOT.with(|c| {
+            let _busy = c.borrow_mut();
+            assert_eq!(crate::decompress(&f).unwrap(), src, "slot borrowed");
+        });
+        assert!(held(), "the borrowed slot is left as it was");
+        // A frame whose literals outgrow ONE_SHOT_KEEPS leaves nothing behind.
+        let mut x = 0x2545_F491_4F6C_DD1Du64;
+        let big: Vec<u8> = (0..200_000)
+            .map(|_| {
+                x ^= x << 13;
+                x ^= x >> 7;
+                x ^= x << 17;
+                b'0' + (x % 64) as u8
+            })
+            .collect();
+        let g = crate::compress(&big, 3).unwrap();
+        assert_eq!(crate::decompress(&g).unwrap(), big);
+        assert!(!held(), "dropped when a large frame grew it");
     }
 
     /// Reusing one allocation across many frames -- the whole point of the API.
