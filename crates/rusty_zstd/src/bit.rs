@@ -478,26 +478,8 @@ impl<'a> SeqBits<'a> {
         self.word = crate::simd::load_u64_le(self.src, at - bytes);
     }
 
-    /// A full-width window is loaded and the next refill stays inside `src`:
-    /// after a [`SeqBits::refill`] in this state, 56 bits can be used blind.
-    #[inline(always)]
-    pub(crate) fn roomy(&self) -> bool {
-        self.ip >= self.lim
-    }
-
-    /// The next `n` bits, not consumed. Needs `n <= avail`.
-    #[inline(always)]
-    pub(crate) fn peek(&self, n: u32) -> u64 {
-        debug_assert!(n as i32 <= self.avail);
-        self.word >> ((self.avail - n as i32) as u32 & 63)
-    }
-
-    #[inline(always)]
-    pub(crate) fn consume(&mut self, n: u32) {
-        self.avail -= n as i32;
-    }
-
     /// Hand the stream back to a [`BitRev`], which can read to its very end.
+    #[cfg(test)]
     #[inline(always)]
     pub(crate) fn into_rev(self) -> BitRev<'a> {
         let consumed = (64 - self.avail) as u32;
@@ -513,6 +495,131 @@ impl<'a> SeqBits<'a> {
     #[inline(always)]
     pub(crate) fn finished_exactly(&self) -> bool {
         self.avail == 0 && self.ip == self.src.as_ptr()
+    }
+}
+
+/// The X1 Huffman loops' reader, held left-justified: the next unread bit is
+/// the top bit of `v`. This is how the X2 loop (`fast_4x2`, with
+/// `init_fast_dstream` and `reload_fast`) already reads its streams; this type
+/// gives the X1 loops the same reader, for tables of up to 11 bits. A table
+/// index is then one shift of `v`, and taking a code is another, by the code's
+/// length straight from its table entry. Nothing counts the bits on the way:
+/// below the unread bits of the window sits one set bit, the mark, which every
+/// read shifts up with them, so the bits read since the window was loaded are
+/// `v.trailing_zeros()`, and only a refill needs that.
+///
+/// `SeqBits` reads `word >> (avail - n) & mask` and then lowers `avail` by the
+/// length it finds, so each symbol waits on a subtract, a shift and a mask
+/// before its table load and on a subtract after it. Here it waits on one
+/// shift before the load and one after.
+///
+/// Reads must leave the mark below the bits they look at: at most 63 bits
+/// read from a window, so a read of `n` bits needs at most `63 - n` read
+/// before it. The X1 loops read five codes of at most 11 bits per refill.
+#[derive(Clone, Copy)]
+pub(crate) struct LeftBits<'a> {
+    v: u64,
+    /// The 8-byte window `v` was loaded from.
+    ip: *const u8,
+    /// `src + 8`: at or above it, a refill (at most 7 bytes) stays in `src`.
+    lim: *const u8,
+    src: &'a [u8],
+}
+
+impl<'a> LeftBits<'a> {
+    /// Continue where `br` stands, if its window is a full 8 bytes with more
+    /// below it ([`Self::roomy`]) and fewer than 64 of its bits are read.
+    /// Otherwise `None`: a shorter stream keeps its [`BitRev`], whose
+    /// container this could not hand back exactly.
+    #[inline(always)]
+    pub(crate) fn from_rev(br: &BitRev<'a>) -> Option<Self> {
+        if br.ptr < 8 || br.bits_consumed >= 64 || br.src.len() < br.ptr + 8 {
+            return None;
+        }
+        let word = crate::simd::load_u64_le(br.src, br.ptr);
+        let c = br.bits_consumed;
+        Some(Self {
+            v: (word << c) | (1u64 << c),
+            ip: br.src.as_ptr().wrapping_add(br.ptr),
+            lim: br.src.as_ptr().wrapping_add(8),
+            src: br.src,
+        })
+    }
+
+    /// A full-width window is loaded and the next refill stays inside `src`.
+    #[inline(always)]
+    pub(crate) fn roomy(&self) -> bool {
+        self.ip >= self.lim
+    }
+
+    /// How many refills in a row stay inside `src`. A window holds 64 bits
+    /// and the mark keeps one of them, so a refill moves it down at most 7
+    /// bytes.
+    #[inline(always)]
+    pub(crate) fn refills_left(&self) -> usize {
+        let room = (self.ip as usize).wrapping_sub(self.lim as usize);
+        if self.ip >= self.lim {
+            room / 7 + 1
+        } else {
+            0
+        }
+    }
+
+    /// Move the window down by the whole bytes read: 56 or more bits unread
+    /// after it.
+    ///
+    /// # Safety
+    ///
+    /// [`Self::roomy`] must hold, so that the window stays inside `src`. It
+    /// does for as many calls in a row as [`Self::refills_left`] gave before
+    /// the first of them.
+    #[inline(always)]
+    #[allow(unsafe_code)]
+    pub(crate) unsafe fn refill(&mut self) {
+        debug_assert!(self.roomy());
+        // The mark: 0..=63 bits read from this window.
+        let t = self.v.trailing_zeros();
+        self.ip = self.ip.wrapping_sub((t >> 3) as usize);
+        let k = t & 7;
+        // SAFETY: `ip >= src + 8` before the subtraction and it moved down at
+        // most 7 bytes, from a window that ended at or before `src`'s end, so
+        // 8 bytes from `ip` are readable.
+        let w = u64::from_le(unsafe { self.ip.cast::<u64>().read_unaligned() });
+        self.v = (w << k) | (1u64 << k);
+    }
+
+    /// The top `64 - sh` unread bits, as an integer; `1 <= 64 - sh <= 11`.
+    #[inline(always)]
+    pub(crate) fn top(&self, sh: u32) -> u64 {
+        debug_assert!((53..64).contains(&sh));
+        self.v >> (sh & 63)
+    }
+
+    /// Take `n <= 11` bits.
+    #[inline(always)]
+    pub(crate) fn skip(&mut self, n: u32) {
+        debug_assert!(n <= 11);
+        self.v <<= n & 63;
+    }
+
+    /// Hand the stream back to a [`BitRev`], which can read to its very end.
+    ///
+    /// The mark was set over the window's lowest bit, a bit no read reaches
+    /// before the next refill but one a `BitRev` holds. So the window is read
+    /// again from `src`, as [`BitRev::from_window`] does after the X2 loop,
+    /// and the `BitRev` is the one that read the same bits itself.
+    #[inline(always)]
+    pub(crate) fn into_rev(self) -> BitRev<'a> {
+        let t = self.v.trailing_zeros();
+        let ptr = (self.ip as usize).wrapping_sub(self.src.as_ptr() as usize);
+        BitRev {
+            src: self.src,
+            ptr,
+            // `ip` is a full window inside `src`: `from_rev` checked the first
+            // one, and `refill` moves it only while `ip >= src + 8`.
+            bit_container: shl64(crate::simd::load_u64_le(self.src, ptr), t),
+            bits_consumed: t,
+        }
     }
 }
 
@@ -631,6 +738,76 @@ impl BitCStream {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// `LeftBits` reads a stream exactly as `BitRev` does: from any point
+    /// where it takes over, through refills and reads of 1 to 11 bits in
+    /// fives, to where it hands the stream back -- every value read, every
+    /// refill's window and the state handed back.
+    #[test]
+    fn left_bits_reads_as_bit_rev_reads() {
+        fn same(a: &BitRev<'_>, b: &BitRev<'_>) -> bool {
+            a.ptr == b.ptr
+                && a.bit_container == b.bit_container
+                && a.bits_consumed == b.bits_consumed
+        }
+        let mut x = 0x9E37_79B9_7F4A_7C15u64;
+        let mut next = move || {
+            x ^= x << 13;
+            x ^= x >> 7;
+            x ^= x << 17;
+            x
+        };
+        let mut handed_back = 0;
+        for case in 0..400 {
+            let len = 1 + (case % 200);
+            let mut src: Vec<u8> = (0..len).map(|_| next() as u8).collect();
+            // The end mark: a stream's last byte is never zero.
+            src[len - 1] |= 1 << (next() % 8);
+            let mut br = BitRev::new(&src).unwrap();
+            // Reads before the take-over, then up to the rest of a reloaded
+            // window, so it starts at every bit offset a hand-back can leave.
+            for _ in 0..next() % 12 {
+                let _ = br.reload();
+                br.skip_bits(1 + (next() % 11) as u32);
+            }
+            let _ = br.reload();
+            br.skip_bits((next() % u64::from(64 - br.bits_consumed.min(63))) as u32);
+            let Some(mut q) = LeftBits::from_rev(&br) else {
+                assert!(br.ptr < 8 || br.bits_consumed >= 64 || src.len() < br.ptr + 8);
+                continue;
+            };
+            assert!(same(&q.into_rev(), &br), "case {case}: take-over");
+            for _ in 0..q.refills_left() {
+                // SAFETY: at most `refills_left()` refills, counted before the
+                // first.
+                #[allow(unsafe_code)]
+                unsafe {
+                    q.refill();
+                }
+                let _ = br.reload();
+                assert!(same(&q.into_rev(), &br), "case {case}: refill");
+                for _ in 0..5 {
+                    // Half the cases read the longest codes only, so a refill
+                    // moves the window as far as it can (7 bytes).
+                    let n = if case % 2 == 0 {
+                        11
+                    } else {
+                        1 + (next() % 11) as u32
+                    };
+                    assert_eq!(
+                        q.top(64 - n),
+                        u64::from(br.look_bits_fast(n)),
+                        "case {case}: read"
+                    );
+                    q.skip(n);
+                    br.skip_bits(n);
+                }
+            }
+            assert!(same(&q.into_rev(), &br), "case {case}: hand-back");
+            handed_back += 1;
+        }
+        assert!(handed_back > 200, "{handed_back} streams taken over");
+    }
 
     #[test]
     fn flush_writes_container_words() {

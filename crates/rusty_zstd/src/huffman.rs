@@ -1,6 +1,6 @@
 //! Huffman tree description and stream decode (RFC 8878 section 4.2).
 
-use crate::bit::{BitRev, SeqBits};
+use crate::bit::{BitRev, LeftBits};
 use crate::error::Error;
 use crate::fse;
 use crate::hufasm::{self, Wide};
@@ -359,6 +359,38 @@ impl HuffmanTable {
         let mask = dt.len() - 1;
         let n = dst.len();
         let mut i = 0usize;
+        // While the stream has a full window with more below it, five symbols
+        // per refill through a `LeftBits`, as in `decode_4x_x1`; the loops
+        // below finish from where it stops.
+        if (1..=X1_BLIND_BITS).contains(&max) && dt.len() >= 1usize << max {
+            if let Some(mut q) = LeftBits::from_rev(br) {
+                let sh = 64 - max;
+                loop {
+                    let passes = ((n - i) / 5).min(q.refills_left());
+                    if passes == 0 {
+                        break;
+                    }
+                    for _ in 0..passes {
+                        // SAFETY: at most `refills_left()` refills since it
+                        // was counted, so the window stays inside the stream.
+                        #[allow(unsafe_code)]
+                        unsafe {
+                            q.refill();
+                        }
+                        for j in 0..5 {
+                            // SAFETY: `passes <= (n - i) / 5` when the passes
+                            // began, so `i + j < n`.
+                            #[allow(unsafe_code)]
+                            unsafe {
+                                *dst.get_unchecked_mut(i + j) = x1_left(&mut q, dt, sh);
+                            }
+                        }
+                        i += 5;
+                    }
+                }
+                *br = q.into_rev();
+            }
+        }
         // The loop guard is `i + 5 <= n`, so `i + 4 <= n - 1`: all five writes
         // are in range by the condition that admitted the iteration.
         // D12 REVERTED -- same reason as D9.
@@ -950,34 +982,63 @@ impl HuffmanTable {
         let n = d0.len().min(d1.len()).min(d2.len()).min(d3.len());
         let mut i = 0usize;
         // Until a stream comes within 8 bytes of its start: five symbols of at
-        // most 11 bits from every 56-bit refill, on the reader whose word does
-        // not move. The loops below finish from exactly where this stops.
-        if max <= X1_BLIND_BITS {
-            let mut q0 = SeqBits::from_rev(&b0);
-            let mut q1 = SeqBits::from_rev(&b1);
-            let mut q2 = SeqBits::from_rev(&b2);
-            let mut q3 = SeqBits::from_rev(&b3);
-            while i + 5 <= n && q0.roomy() && q1.roomy() && q2.roomy() && q3.roomy() {
-                q0.refill();
-                q1.refill();
-                q2.refill();
-                q3.refill();
-                for k in i..i + 5 {
-                    // SAFETY: `k < i + 5 <= n`, the shortest output's length.
-                    #[allow(unsafe_code)]
-                    unsafe {
-                        *d0.get_unchecked_mut(k) = x1_sym(&mut q0, dt, mask, max);
-                        *d1.get_unchecked_mut(k) = x1_sym(&mut q1, dt, mask, max);
-                        *d2.get_unchecked_mut(k) = x1_sym(&mut q2, dt, mask, max);
-                        *d3.get_unchecked_mut(k) = x1_sym(&mut q3, dt, mask, max);
+        // most 11 bits from every refill, which leaves 56 or more unread, on a
+        // `LeftBits`. The loops below finish from exactly where this stops.
+        if (1..=X1_BLIND_BITS).contains(&max) && dt.len() >= 1usize << max {
+            if let (Some(mut q0), Some(mut q1), Some(mut q2), Some(mut q3)) = (
+                LeftBits::from_rev(&b0),
+                LeftBits::from_rev(&b1),
+                LeftBits::from_rev(&b2),
+                LeftBits::from_rev(&b3),
+            ) {
+                // Left-justified readers (`LeftBits`): the top `max` bits index
+                // the table with no mask, which the length check above allows.
+                let sh = 64 - max;
+                // Passes of one refill and five symbols per stream. A refill
+                // moves a window down at most 7 bytes and a pass writes 5
+                // bytes to each output, so the number of passes that stay
+                // inside every stream and every output is known before they
+                // start, and they run with no test but the count.
+                loop {
+                    let passes = ((n - i) / 5)
+                        .min(q0.refills_left())
+                        .min(q1.refills_left())
+                        .min(q2.refills_left())
+                        .min(q3.refills_left());
+                    if passes == 0 {
+                        break;
+                    }
+                    for _ in 0..passes {
+                        // SAFETY: at most each stream's `refills_left()`
+                        // refills since they were counted, so every window
+                        // stays inside its stream.
+                        #[allow(unsafe_code)]
+                        unsafe {
+                            q0.refill();
+                            q1.refill();
+                            q2.refill();
+                            q3.refill();
+                        }
+                        for j in 0..5 {
+                            let k = i + j;
+                            // SAFETY: `passes <= (n - i) / 5` when the passes
+                            // began, so `k < i + 5 <= n`, the shortest output.
+                            #[allow(unsafe_code)]
+                            unsafe {
+                                *d0.get_unchecked_mut(k) = x1_left(&mut q0, dt, sh);
+                                *d1.get_unchecked_mut(k) = x1_left(&mut q1, dt, sh);
+                                *d2.get_unchecked_mut(k) = x1_left(&mut q2, dt, sh);
+                                *d3.get_unchecked_mut(k) = x1_left(&mut q3, dt, sh);
+                            }
+                        }
+                        i += 5;
                     }
                 }
-                i += 5;
+                b0 = q0.into_rev();
+                b1 = q1.into_rev();
+                b2 = q2.into_rev();
+                b3 = q3.into_rev();
             }
-            b0 = q0.into_rev();
-            b1 = q1.into_rev();
-            b2 = q2.into_rev();
-            b3 = q3.into_rev();
         }
         // D9 REVERTED -- see the ledger. The census that justified deleting
         // this loop was wrong by 16x.
@@ -1028,19 +1089,19 @@ impl HuffmanTable {
 /// Longest code the blind X1 loops take: five of them fit a 56-bit refill.
 const X1_BLIND_BITS: u32 = 11;
 
-/// One X1 symbol. The caller has at least `max` unread bits in the word.
+/// One X1 symbol. The caller has at least `64 - sh` unread bits in the window.
 ///
 /// No test for a zero length: `table_from_weights` accepts only weights whose
 /// codes fill the table completely, so every slot was written with a length
 /// of at least 1 (`write_x2` rests on the same fact).
 #[inline(always)]
-fn x1_sym(q: &mut SeqBits<'_>, dt: &[u16], mask: usize, max: u32) -> u8 {
-    debug_assert!(!dt.is_empty() && mask == dt.len() - 1);
-    // SAFETY: masked to the table's power-of-two length.
+fn x1_left(q: &mut LeftBits<'_>, dt: &[u16], sh: u32) -> u8 {
+    debug_assert!(dt.len() >= 1usize << (64 - sh));
+    // SAFETY: `top(sh)` is below `1 << (64 - sh)`, at most `dt.len()`.
     #[allow(unsafe_code)]
-    let e = *unsafe { dt.get_unchecked(q.peek(max) as usize & mask) };
+    let e = *unsafe { dt.get_unchecked(q.top(sh) as usize) };
     debug_assert!(e >> 8 != 0);
-    q.consume(u32::from(e >> 8));
+    q.skip(u32::from(e >> 8));
     e as u8
 }
 
@@ -5531,6 +5592,157 @@ mod tests {
                 100.0 * f64::from(mean_le55) / f64::from(n),
                 100.0 * f64::from(mean_le60) / f64::from(n),
                 100.0 * f64::from(mean_le70) / f64::from(n),
+            );
+        }
+    }
+
+    /// The X1 passes stop for the shortest stream and the shortest output. On
+    /// random X1 tables of every depth, with streams that are valid, damaged or
+    /// random, and outputs longer or shorter than the streams hold,
+    /// `decode_stream` and `decode_4x` give what a per-symbol `BitRev` gives,
+    /// stream by stream, and write nothing past their outputs.
+    #[test]
+    fn x1_passes_match_a_per_symbol_reader_on_any_stream() {
+        fn one(t: &HuffmanTable, src: &[u8], dst: &mut [u8]) -> Result<(), Error> {
+            let mut br = BitRev::new(src)?;
+            let (dt, max) = (t.table.as_slice(), u32::from(t.max_bits));
+            for d in dst.iter_mut() {
+                let _ = br.reload();
+                let e = dt[br.look_bits(max) as usize & (dt.len() - 1)];
+                br.skip_bits(u32::from(e >> 8));
+                *d = e as u8;
+            }
+            if br.finished_exactly() {
+                Ok(())
+            } else {
+                Err(Error::Corruption)
+            }
+        }
+        let mut x = 0x2545_F491_4F6C_DD1Du64;
+        let mut next = move |n: u64| {
+            x ^= x << 13;
+            x ^= x >> 7;
+            x ^= x << 17;
+            x % n.max(1)
+        };
+        // Four codes of every depth 1..=11, each with its X1-only table.
+        let mut codes: Vec<(HuffCTable, HuffmanTable)> = Vec::new();
+        while codes.len() < 44 {
+            let mut freq = [0u32; 256];
+            let skew = next(20) as u32;
+            let nsym = 2 + next(255) as usize;
+            for (k, f) in freq.iter_mut().enumerate().take(nsym) {
+                *f = 1 + next(1 + (1u64 << (k as u32 * skew / 8).min(24))) as u32;
+            }
+            let Ok(ct) = build_ctable_from_freq(&freq) else {
+                continue;
+            };
+            let mut w = [0u8; 256];
+            let nw = ct.weights().len();
+            w[..nw].copy_from_slice(ct.weights());
+            let t = table_from_weights(None, &mut w, nw, false).expect("table");
+            if codes.iter().filter(|c| c.1.max_bits == t.max_bits).count() < 4 {
+                codes.push((ct, t));
+            }
+        }
+        const PAD: usize = 8;
+        for round in 0..6_000usize {
+            let (ct, t) = &codes[round % codes.len()];
+            let present: Vec<u8> = (0..=255u8).filter(|&s| ct.nbits(s) > 0).collect();
+            let len = next(900).max(6) as usize;
+            let mut d: Vec<u8> = (0..len)
+                .map(|_| present[next(present.len() as u64) as usize])
+                .collect();
+            // Every other round one quarter takes the shortest code only, so
+            // its stream is the shortest in bytes while holding as many
+            // symbols: each stream's own bound must stop the passes.
+            if round % 2 == 0 {
+                let short = *present.iter().min_by_key(|&&s| ct.nbits(s)).unwrap();
+                let q = len.div_ceil(4);
+                let k = next(4) as usize;
+                for v in d.iter_mut().skip(k * q).take(q) {
+                    *v = short;
+                }
+            }
+            // Valid, damaged (a flipped bit, a cut) or random streams.
+            let (Ok(mut a), Ok(mut b)) = (ct.encode_stream(&d), encode_4_streams(ct, &d)) else {
+                continue;
+            };
+            let (src1, src4) = match round % 3 {
+                0 => (a, b),
+                1 => {
+                    let i = next(a.len() as u64) as usize;
+                    a[i] ^= 1 << next(8);
+                    let j = 6 + next(b.len() as u64 - 6) as usize;
+                    b[j] ^= 1 << next(8);
+                    a.truncate(a.len() - next(2) as usize);
+                    (a, b)
+                }
+                _ => {
+                    a = (0..1 + next(300)).map(|_| next(256) as u8).collect();
+                    let sizes = [1 + next(200), 1 + next(200), 1 + next(200), 1 + next(200)];
+                    b = sizes[..3]
+                        .iter()
+                        .flat_map(|&z| (z as u16).to_le_bytes())
+                        .collect();
+                    for z in sizes {
+                        b.extend((0..z).map(|_| next(256) as u8));
+                        *b.last_mut().unwrap() |= 1;
+                    }
+                    *a.last_mut().unwrap() |= 1;
+                    (a, b)
+                }
+            };
+            // The symbol count the streams hold, or a few more or fewer.
+            let n = (d.len() + next(9) as usize).saturating_sub(4).max(6);
+            if src1.is_empty() {
+                continue;
+            }
+            let mut a = vec![0x5Au8; n + PAD];
+            let mut b = vec![0x5Au8; n];
+            let got = t.decode_stream(&src1, &mut a[..n]);
+            assert_eq!(got, one(t, &src1, &mut b), "round {round}");
+            assert_eq!(&a[..n], &b[..], "round {round}");
+            assert!(
+                a[n..].iter().all(|&v| v == 0x5A),
+                "round {round}: wrote past the output"
+            );
+            // Four streams, split as `decode_huff_streams` splits them.
+            let j = |k: usize| usize::from(u16::from_le_bytes([src4[k], src4[k + 1]]));
+            let (s1, s2, s3) = (j(0), j(2), j(4));
+            let body = &src4[6..];
+            if s1 + s2 + s3 >= body.len() || s1 == 0 || s2 == 0 || s3 == 0 {
+                continue;
+            }
+            let s = [
+                &body[..s1],
+                &body[s1..s1 + s2],
+                &body[s1 + s2..s1 + s2 + s3],
+                &body[s1 + s2 + s3..],
+            ];
+            let chunk = n.div_ceil(4);
+            let mut a = vec![0x5Au8; n + PAD];
+            let mut b = vec![0x5Au8; n];
+            let (d0, r) = a[..n].split_at_mut(chunk);
+            let (d1, r) = r.split_at_mut(chunk);
+            let (d2, d3) = r.split_at_mut(chunk);
+            let got = t.decode_4x(s[0], s[1], s[2], s[3], d0, d1, d2, d3);
+            let (e0, r) = b.split_at_mut(chunk);
+            let (e1, r) = r.split_at_mut(chunk);
+            let (e2, e3) = r.split_at_mut(chunk);
+            let want = [e0, e1, e2, e3]
+                .into_iter()
+                .zip(s)
+                .map(|(d, s)| one(t, s, d))
+                .collect::<Result<Vec<()>, Error>>()
+                .map(|_| ());
+            assert_eq!(got, want, "round {round}");
+            if got.is_ok() {
+                assert_eq!(&a[..n], &b[..], "round {round}");
+            }
+            assert!(
+                a[n..].iter().all(|&v| v == 0x5A),
+                "round {round}: wrote past the output"
             );
         }
     }
